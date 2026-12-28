@@ -228,6 +228,30 @@ except Exception:
     HIST = {}
 
 
+def raw_first(a):
+    """Plain count from a SMART attribute = first number of smartctl's raw string.
+    (Seagate 188 packs three 16-bit counters into one 48-bit raw value.)"""
+    import re
+    raw = a.get("raw") or {}
+    m = re.match(r"\s*(\d+)", str(raw.get("string", "")))
+    return int(m.group(1)) if m else raw.get("value")
+
+
+def fix_packed():
+    """Convert packed Command_Timeout values already stored in the history."""
+    changed = False
+    with HLOCK:
+        for h in HIST.values():
+            for sn in [h.get("before"), h.get("latest")] + list(h.get("timeline") or []):
+                v = (sn or {}).get("cmd_timeout")
+                if isinstance(v, int) and v > 0xFFFF:
+                    sn["cmd_timeout"] = (v >> 32) & 0xFFFF
+                    changed = True
+    if changed:
+        save_hist()
+        log("SMART history: packed Command_Timeout (188) values converted to plain counts")
+
+
 def read_smart(dev):
     j = sj(["smartctl", "-i", "-H", "-A", "-l", "selftest", "-j", dev], 90)
     if not j or ("smart_status" not in j and "ata_smart_attributes" not in j):
@@ -238,7 +262,7 @@ def read_smart(dev):
          "hours": j.get("power_on_time", {}).get("hours"),
          "power_cycles": j.get("power_cycle_count")}
     for i, k in SMART_IDS:
-        s[k] = attrs[i]["raw"]["value"] if i in attrs else None
+        s[k] = raw_first(attrs[i]) if i in attrs else None
     st = j.get("ata_smart_self_test_log", {}).get("standard", {}).get("table", [])
     if st:
         s["last_selftest"] = (f"{st[0].get('type', {}).get('string', '?')}: "
@@ -578,7 +602,7 @@ def hist_text():
            "Threshold = score at which the attribute counts as FAILED (0 = it can never trigger FAILED).",
            "Worst = lowest score ever recorded. Margin = Normalized - Threshold (only where Threshold > 0).",
            "Flags: P pre-failure, O updated online, S performance, R error rate, C event count, K auto-keep.",
-           "Note (Seagate): raw values of attributes 1, 7 and 195 are packed counters, not error counts.",
+           "Note (Seagate): raw values of attributes 1, 7 and 195 are packed counters, not error counts; 188 holds three counters (summary shows the first).",
            ""]
     with HLOCK:
         items = json.loads(json.dumps(HIST))
@@ -1177,11 +1201,12 @@ const HBADID=[5,10,187,188,196,197,198,199];
 function nv(v){return v===undefined||v===null||v===''?'<span class=muted>-</span>':esc(typeof v==='number'?v.toLocaleString():v)}
 function rawNum(a){if(!a)return null;const m=String(a.raw_str??'').match(/^\d+/);return m?Number(m[0]):(typeof a.raw==='number'?a.raw:null)}
 function rawTxt(a){return a&&a.raw_str!=null&&a.raw_str!==''?esc(a.raw_str):nv(a&&a.raw)}
+function freshScore(a){return a.value>200?253:a.value>100?200:100}
 function attrTable(attrs){
  if(!attrs||!attrs.length)return '<div class=muted>No full attribute table stored for this reading.</div>';
  return '<div style="overflow-x:auto"><table><tr><th class=num>ID</th><th>Attribute</th><th>Value</th><th class=num>Normalized</th><th class=num>Threshold</th><th class=num>Worst</th><th class=num>Margin</th><th>Type</th><th>Flags</th><th>Failing</th></tr>'+
  attrs.map(a=>{const m=(a.thresh>0&&typeof a.value==='number')?a.value-a.thresh:null;
-  const failing=a.failed&&a.failed!=='-',near=m!==null&&m<=10,cls=failing?'fail':(near?'near':'');
+  const failing=a.failed&&a.failed!=='-',near=m!==null&&m<=10&&a.value<freshScore(a),cls=failing?'fail':(near?'near':'');
   const bad=HBADID.includes(a.id)&&rawNum(a)>0;
   return `<tr class="${cls}"><td class=num>${a.id}</td><td>${esc(a.name)}</td><td class="${bad?'bad':''}">${rawTxt(a)}</td><td class=num>${nv(a.value)}</td><td class=num>${nv(a.thresh)}</td><td class=num>${nv(a.worst)}</td><td class="num ${near?'bad':''}">${m===null?'<span class=muted>-</span>':m}</td><td>${a.prefail?'<b>Pre-fail</b>':'Old age'}</td><td><code>${esc(a.flags||'-')}</code></td><td class="${failing?'bad':''}">${esc(a.failed||'-')}</td></tr>`}).join('')+'</table></div>'}
 function cmpTable(b,l){
@@ -1195,8 +1220,8 @@ function cmpTable(b,l){
   return `<tr><td class=num>${i}</td><td>${esc(y.name||x.name)}</td><td>${rawTxt(x)}</td><td>${rawTxt(y)}</td><td class="num ${dc}">${d===null?'-':(d>0?'+':'')+d.toLocaleString()}</td><td class=num>${nv(x.value)}</td><td class="num ${nd}">${nv(y.value)}</td><td class=num>${nv(y.thresh??x.thresh)}</td><td class=num>${nv(y.worst)}</td></tr>`}).join('')+'</table></div>'}
 function snapHead(s,label){return `<div style="margin-bottom:8px"><b>${label}</b> — taken <b>${esc(s.time||'-')}</b> · Health ${hv('passed',s.passed)} · Temp ${nv(s.temp)}°C · Power-on ${nv(s.hours)} h · Power cycles ${nv(s.power_cycles)} · Last self-test: ${esc(s.last_selftest||'-')}${s.source?`<br><span class=muted>${esc(s.source)}</span>`:''}${s.attrs_note?` <span class=muted>· table ${esc(s.attrs_note)}</span>`:''}</div>`}
 const SLEGEND=`<div class=muted style="margin-top:12px;font-size:.9em;line-height:1.6">
-<b>Value</b> = raw value reported by the drive · <b>Normalized</b> = manufacturer's health score (higher is better) · <b>Threshold</b> = score at which the attribute counts as FAILED (0 = it can never trigger FAILED) · <b>Worst</b> = lowest score ever · <b>Margin</b> = Normalized − Threshold (orange row = 10 or less, close to failing) · <b>Failing</b> = FAILING_NOW / In_the_past (red row)<br>
-<b>Flags:</b> P pre-failure · O updated online · S performance · R error rate · C event count · K auto-keep · <b>Seagate:</b> raw values of 1, 7 and 195 are packed counters, not error counts</div>`;
+<b>Value</b> = raw value reported by the drive · <b>Normalized</b> = manufacturer's health score (higher is better) · <b>Threshold</b> = score at which the attribute counts as FAILED (0 = it can never trigger FAILED) · <b>Worst</b> = lowest score ever · <b>Margin</b> = Normalized − Threshold (orange row = 10 or less <i>and</i> dropped from its starting score, i.e. really close to failing) · <b>Failing</b> = FAILING_NOW / In_the_past (red row)<br>
+<b>Flags:</b> P pre-failure · O updated online · S performance · R error rate · C event count · K auto-keep · <b>Seagate:</b> raw values of 1, 7 and 195 are packed counters, not error counts · 188 holds three counters (summary shows the first)</div>`;
 async function openSmart(serial,keepTab){
  SM.serial=serial;if(!keepTab)SM.tab='current';
  document.getElementById('mbox').innerHTML='<div class=muted>Loading…</div>';
@@ -1435,6 +1460,7 @@ def main():
 
     import_old_reports()
     backfill_attrs()
+    fix_packed()
     signal.signal(signal.SIGTERM, lambda *a: STOP.set())
     signal.signal(signal.SIGINT, lambda *a: STOP.set())
     srv = ThreadingHTTPServer(("0.0.0.0", int(CFG["port"])), Handler)
