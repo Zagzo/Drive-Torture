@@ -1,7 +1,9 @@
 # 🔥 Drive Torture
 
 **CREATED FULLY USING CLAUDE OPUS 5.5**
-> **Run a destructive 24/7 burn-in, secure wipe and SMART evidence collector for failing hard drives, from a web UI. Built for a ZimaBoard running Ubuntu Server.**
+
+
+**Run a destructive 24/7 burn-in, secure wipe and SMART evidence collector for failing hard drives, from a web UI. Built for a ZimaBoard running Ubuntu Server.**
 
 Drive Torture repeatedly writes, reads back and verifies every sector of a hard drive. It also runs random-seek storms and SMART self-tests in an endless loop, so faults the drive already has show up in its SMART data and logs. It records before and after SMART results for every drive, sends Discord alerts, and picks up where it left off after a reboot or power cut.
 
