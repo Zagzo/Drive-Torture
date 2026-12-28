@@ -248,6 +248,7 @@ def read_smart(dev):
         (s[k] or 0) > 0 for k in ("realloc", "pending", "uncorrect", "reported_uncorrect"))
     s["_info"] = {"model": j.get("model_name"), "firmware": j.get("firmware_version"),
                   "size": j.get("user_capacity", {}).get("bytes")}
+    s["_attrs"] = attr_table(j)
     return s
 
 
@@ -293,6 +294,7 @@ def record_smart(serial, dev, s):
     t = now_str()
     cur = {k: s.get(k) for k in SNAP_KEYS}
     cur["time"] = t
+    attrs = s.get("_attrs") or []
     with HLOCK:
         h = HIST.setdefault(serial, new_hist(serial, t))
         h["model"] = info.get("model") or h.get("model")
@@ -301,12 +303,12 @@ def record_smart(serial, dev, s):
         h["last_seen"], h["last_dev"] = t, dev
         first = h.get("before") is None
         if first:
-            h["before"] = dict(cur, source="first reading by this tool - " +
+            h["before"] = dict(cur, attrs=attrs, source="first reading by this tool - " +
                                ("a job was already running" if mode != "idle" else "before any job"))
         prev = h.get("latest")
         if prev is None or any(prev.get(k) != cur.get(k) for k in CHANGE_KEYS):
             h["timeline"] = (h.get("timeline", []) + [cur])[-200:]
-        h["latest"] = cur
+        h["latest"] = dict(cur, attrs=attrs)
         want_latest = not first and time.time() - h.get("latest_report_at", 0) > 3600
         if first or want_latest:
             h["latest_report_at"] = time.time()
@@ -399,44 +401,223 @@ def import_old_reports():
         save_hist()
 
 
+import re
+
+
+def attr_table(j):
+    rows = []
+    for a in j.get("ata_smart_attributes", {}).get("table", []):
+        fl, raw = a.get("flags") or {}, a.get("raw") or {}
+        wf = str(a.get("when_failed") or "").strip()
+        rows.append({"id": a.get("id"), "name": a.get("name"), "raw": raw.get("value"),
+                     "raw_str": str(raw.get("string", "")).strip(), "value": a.get("value"),
+                     "worst": a.get("worst"), "thresh": a.get("thresh"),
+                     "flags": str(fl.get("string", "")).strip(), "prefail": bool(fl.get("prefailure")),
+                     "failed": {"now": "FAILING_NOW", "past": "In_the_past"}.get(wf, wf or "-")})
+    return rows
+
+
+def parse_attr_text(txt):
+    """Attribute table from a saved 'smartctl -x' report (fills in readings taken before this update)."""
+    rows, on = [], False
+    pat = re.compile(r"\s*(\d{1,3})\s+(\S+)\s+([-A-Za-z]{2,8})\s+(\d{1,3})\s+(\d{1,3})\s+(\d{1,3}|-+)\s+(\S+)\s+(.*\S)\s*$")
+    for line in txt.splitlines():
+        if "ATTRIBUTE_NAME" in line:
+            on = True
+            continue
+        if not on:
+            continue
+        if not line.strip():
+            if rows:
+                break
+            continue
+        m = pat.match(line)
+        if not m:
+            continue
+        flags, rs = m.group(3), m.group(8).strip()
+        n = re.match(r"\d+", rs)
+        rows.append({"id": int(m.group(1)), "name": m.group(2), "raw": int(n.group()) if n else None,
+                     "raw_str": rs, "value": int(m.group(4)), "worst": int(m.group(5)),
+                     "thresh": int(m.group(6)) if m.group(6).isdigit() else None,
+                     "flags": flags, "prefail": flags.startswith("P"),
+                     "failed": {"-": "-", "NOW": "FAILING_NOW", "Past": "In_the_past"}.get(m.group(7), m.group(7))})
+    return rows
+
+
+def backfill_attrs():
+    changed = False
+    with HLOCK:
+        items = list(HIST.items())
+    for serial, h in items:
+        for key in ("before", "latest"):
+            snap = h.get(key)
+            fn = (h.get("reports") or {}).get(key)
+            if not snap or snap.get("attrs") or not fn:
+                continue
+            try:
+                with open(os.path.join(LOG_DIR, fn), errors="replace") as f:
+                    attrs = parse_attr_text(f.read())
+            except OSError:
+                continue
+            if attrs:
+                with HLOCK:
+                    snap["attrs"] = attrs
+                    snap["attrs_note"] = "read from saved report " + fn
+                log(f"SMART history: full '{key}' attribute table filled in from {fn}", serial)
+                changed = True
+    if changed:
+        save_hist()
+
+
+def smart_lite(s):
+    return {k: v for k, v in (s or {}).items() if k != "_attrs"}
+
+
+def _noattrs(snap):
+    return {k: v for k, v in snap.items() if k != "attrs"} if snap else snap
+
+
 def hist_view():
     with HLOCK:
-        return json.loads(json.dumps({s: dict(h, timeline=h.get("timeline", [])[-50:]) for s, h in HIST.items()}))
+        return json.loads(json.dumps({s: dict(h, timeline=h.get("timeline", [])[-50:],
+                                              before=_noattrs(h.get("before")), latest=_noattrs(h.get("latest")))
+                                      for s, h in HIST.items()}))
+
+
+def hist_detail(serial):
+    with HLOCK:
+        h = HIST.get(serial)
+        return json.loads(json.dumps(h)) if h else None
+
+
+ROW_IDS = {"realloc": 5, "realloc_events": 196, "pending": 197, "uncorrect": 198, "reported_uncorrect": 187,
+           "cmd_timeout": 188, "spin_retry": 10, "crc": 199, "temp": 194, "hours": 9, "power_cycles": 12}
+BAD_IDS = (5, 10, 187, 188, 196, 197, 198, 199)
+
+
+def _fv(v):
+    return "-" if v is None or v == "" else str(v)
+
+
+def _hfmt(k, v):
+    if v is None:
+        return "-"
+    if k == "passed":
+        return "PASSED" if v else "FAILED"
+    return str(v)
+
+
+def _rawnum(a):
+    m = re.match(r"\d+", str((a or {}).get("raw_str") or ""))
+    if m:
+        return int(m.group())
+    r = (a or {}).get("raw")
+    return r if isinstance(r, int) else None
+
+
+def _rawtxt(a):
+    s = (a or {}).get("raw_str")
+    return str(s) if s not in (None, "") else _fv((a or {}).get("raw"))
+
+
+def attr_lines(attrs):
+    if not attrs:
+        return ["  (no full attribute table stored for this reading)"]
+    out = [f"{'ID':>4}  {'Attribute':<25} {'Value (raw)':<22} {'Norm':>5} {'Thresh':>6} {'Worst':>5} {'Margin':>6}  "
+           f"{'Type':<8} {'Flags':<7} Failing", "  " + "-" * 108]
+    for a in attrs:
+        th, v = a.get("thresh"), a.get("value")
+        mg = v - th if isinstance(v, int) and isinstance(th, int) and th > 0 else None
+        name = str(a.get("name") or "?")[:25]
+        typ = "Pre-fail" if a.get("prefail") else "Old_age"
+        out.append(f"{_fv(a.get('id')):>4}  {name:<25} {_rawtxt(a)[:22]:<22} {_fv(v):>5} {_fv(th):>6} "
+                   f"{_fv(a.get('worst')):>5} {_fv(mg):>6}  {typ:<8} {(a.get('flags') or '-'):<7} {a.get('failed') or '-'}")
+    return out
+
+
+def compare_lines(b, l):
+    B = {a.get("id"): a for a in (b or [])}
+    L = {a.get("id"): a for a in (l or [])}
+    if not B or not L:
+        return ["  (needs a full attribute table for both readings)"]
+    out = [f"{'ID':>4}  {'Attribute':<25} {'Raw before':>18} {'Raw after':>18} {'Change':>10} "
+           f"{'Norm before':>11} {'Norm after':>10} {'Thresh':>6}", "  " + "-" * 108]
+    for i in sorted(k for k in set(B) | set(L) if k is not None):
+        x, y = B.get(i) or {}, L.get(i) or {}
+        rb, ra = _rawnum(x), _rawnum(y)
+        d = ra - rb if rb is not None and ra is not None else None
+        dtxt = "-" if d is None else f"{d:+,d}"
+        warn = "  <-- WORSE" if (d or 0) > 0 and i in BAD_IDS else ""
+        nb, na = x.get("value"), y.get("value")
+        if y.get("prefail") and isinstance(nb, int) and isinstance(na, int) and na < nb:
+            warn += "  <-- score dropped"
+        name = str(y.get("name") or x.get("name") or "?")[:25]
+        th = y.get("thresh", x.get("thresh"))
+        out.append(f"{i:>4}  {name:<25} {_rawtxt(x)[:18]:>18} {_rawtxt(y)[:18]:>18} {dtxt:>10} "
+                   f"{_fv(nb):>11} {_fv(na):>10} {_fv(th):>6}{warn}")
+    return out
+
+
+def timeline_lines(tl):
+    if not tl:
+        return ["  (no readings recorded)"]
+    out = [f"  {'Date / time':<20}{'Health':<8}{'Realloc 5':>10}{'Pend 197':>10}{'Unc 198':>9}{'Rep 187':>9}"
+           f"{'CRC 199':>9}  Last self-test", "  " + "-" * 108]
+    for t in tl:
+        out.append(f"  {str(t.get('time') or '-'):<20}{_hfmt('passed', t.get('passed')):<8}{_fv(t.get('realloc')):>10}"
+                   f"{_fv(t.get('pending')):>10}{_fv(t.get('uncorrect')):>9}{_fv(t.get('reported_uncorrect')):>9}"
+                   f"{_fv(t.get('crc')):>9}  {t.get('last_selftest') or '-'}")
+    return out
 
 
 def hist_text():
-    def fmt(k, v):
-        if v is None:
-            return "-"
-        if k == "passed":
-            return "PASSED" if v else "FAILED"
-        return str(v)
     out = ["DRIVE TORTURE - SMART BEFORE / AFTER REPORT",
-           f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S %Z')} on {os.uname().nodename}", ""]
+           f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S %Z')} on {os.uname().nodename}",
+           "",
+           "Value = raw value reported by the drive. Normalized = manufacturer health score (higher is better).",
+           "Threshold = score at which the attribute counts as FAILED (0 = it can never trigger FAILED).",
+           "Worst = lowest score ever recorded. Margin = Normalized - Threshold (only where Threshold > 0).",
+           "Flags: P pre-failure, O updated online, S performance, R error rate, C event count, K auto-keep.",
+           "Note (Seagate): raw values of attributes 1, 7 and 195 are packed counters, not error counts.",
+           ""]
     with HLOCK:
         items = json.loads(json.dumps(HIST))
     for s, h in sorted(items.items()):
         b, l = h.get("before") or {}, h.get("latest") or {}
-        out += ["=" * 78,
+        reps = h.get("reports") or {}
+        out += ["=" * 112,
                 f"Serial number : {s}",
                 f"Model         : {h.get('model') or '?'}    Firmware: {h.get('firmware') or '?'}",
                 f"Capacity      : {(h.get('size') or 0) / 1e12:.2f} TB",
                 f"First seen    : {h.get('first_seen')}    Last seen: {h.get('last_seen')}",
                 f"BEFORE taken  : {b.get('time', '-')}  ({b.get('source', '')})",
                 f"AFTER taken   : {l.get('time', '-')}",
+                f"Full reports  : before = {reps.get('before') or '-'}   latest = {reps.get('latest') or '-'}   (in {LOG_DIR})",
                 "",
-                f"{'Attribute':<32}{'Before':>14}{'After':>14}{'Change':>12}",
-                "-" * 72]
+                "SUMMARY",
+                f"{'ID':>4}  {'Attribute':<30}{'Before':>14}{'After':>14}{'Change':>12}",
+                "  " + "-" * 72]
         for k, label in HROWS:
+            name = re.sub(r"\s*\(\d+\)$", "", label)
+            rid = str(ROW_IDS.get(k, "-"))
             bv, lv = b.get(k), l.get(k)
             ch = ""
             if type(bv) is int and type(lv) is int:
                 ch = f"{lv - bv:+d}"
             elif k == "passed" and bv is not None and lv is not None and bv != lv:
                 ch = "CHANGED"
-            out.append(f"{label:<32}{fmt(k, bv):>14}{fmt(k, lv):>14}{ch:>12}")
+            out.append(f"{rid:>4}  {name:<30}{_hfmt(k, bv):>14}{_hfmt(k, lv):>14}{ch:>12}")
         out += [f"Last self-test BEFORE : {b.get('last_selftest') or '-'}",
-                f"Last self-test AFTER  : {l.get('last_selftest') or '-'}", ""]
+                f"Last self-test AFTER  : {l.get('last_selftest') or '-'}",
+                "", f"ALL ATTRIBUTES - BEFORE ({b.get('time', '-')})"]
+        out += attr_lines(b.get("attrs"))
+        out += ["", f"ALL ATTRIBUTES - AFTER ({l.get('time', '-')})"]
+        out += attr_lines(l.get("attrs"))
+        out += ["", "BEFORE vs AFTER - ALL ATTRIBUTES"]
+        out += compare_lines(b.get("attrs"), l.get("attrs"))
+        out += ["", "CHANGES OVER TIME"]
+        out += timeline_lines(h.get("timeline") or [])
+        out += [""]
     return "\n".join(out) + "\n"
 
 
@@ -906,6 +1087,14 @@ button{background:#333;color:#eee;border:1px solid #555;border-radius:5px;paddin
 button.danger{background:#7a1d12;border-color:#b33}
 .tag{font-size:.8em;padding:1px 6px;border-radius:4px;background:#5a4500;color:#ffd75e}
 a{color:#7ab7ff}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.75);display:none;align-items:flex-start;justify-content:center;z-index:50;overflow:auto;padding:30px 10px}
+.modal.open{display:flex}
+.mbox{background:#1c1c1c;border:1px solid #444;border-radius:8px;padding:16px;width:min(1250px,100%)}
+.tabs button.on{background:#e0482c;border-color:#e0482c}
+td.num,th.num{text-align:right}
+tr.fail td{background:#4a1410}
+tr.near td{background:#3d2a00}
+code{font-family:ui-monospace,monospace}
 pre{white-space:pre-wrap;font-size:12px;max-height:350px;overflow:auto}
 </style></head><body>
 <h1>Drive Torture</h1>
@@ -917,6 +1106,7 @@ pre{white-space:pre-wrap;font-size:12px;max-height:350px;overflow:auto}
 <div class=card><h3>SMART history — before vs current / after <span class=muted>(every drive ever seen, connected or not)</span></h3>
 <div><a href="/smart-report.txt" target=_blank>📄 Text report for all drives (for RMA)</a></div>
 <div id=hist></div></div>
+<div id=smodal class=modal><div class=mbox id=mbox></div></div>
 <div class=card><h3>Event log</h3><pre id=ev></pre></div>
 <script>
 const MODES={torture:'Torture test',wipe_quick:'Quick wipe',wipe_full:'Full wipe',idle:'Idle'};
@@ -955,7 +1145,7 @@ async function act(serial,action,extra){
  alert(j.ok?'OK: '+j.message:'Error: '+j.error); tick();
 }
 document.addEventListener('click',e=>{const b=e.target.closest('button[data-a]');if(b)act(b.dataset.s,b.dataset.a,b.dataset.x)});
-const HROWS=[['passed','SMART overall health'],['realloc','Reallocated sectors (5)'],['realloc_events','Reallocation events (196)'],['pending','Pending sectors (197)'],['uncorrect','Offline uncorrectable (198)'],['reported_uncorrect','Reported uncorrect (187)'],['cmd_timeout','Command timeout (188)'],['spin_retry','Spin retry (10)'],['crc','UDMA CRC errors (199)'],['last_selftest','Last self-test'],['temp','Temperature °C'],['hours','Power-on hours'],['power_cycles','Power cycles']];
+const HROWS=[['passed','SMART overall health','-'],['realloc','Reallocated sectors',5],['realloc_events','Reallocation events',196],['pending','Pending sectors',197],['uncorrect','Offline uncorrectable',198],['reported_uncorrect','Reported uncorrect',187],['cmd_timeout','Command timeout',188],['spin_retry','Spin retry',10],['crc','UDMA CRC errors',199],['last_selftest','Last self-test','-'],['temp','Temperature °C',194],['hours','Power-on hours',9],['power_cycles','Power cycles',12]];
 const HBAD=['realloc','realloc_events','pending','uncorrect','reported_uncorrect','cmd_timeout','spin_retry','crc'];
 function hv(k,v){if(v===undefined||v===null)return '<span class=muted>-</span>';if(k==='passed')return v?'<span class=ok>PASSED</span>':'<b class=bad>FAILED</b>';return esc(typeof v==='number'?v.toLocaleString():v)}
 function hdiff(k,a,b){if(a==null||b==null)return '';
@@ -965,7 +1155,7 @@ function hdiff(k,a,b){if(a==null||b==null)return '';
  return `<span class="${HBAD.includes(k)?(d>0?'bad':'ok'):''}">${d>0?'+':''}${d.toLocaleString()}</span>`}
 let lastHist='';
 function renderHist(j){
- const conn={};for(const x of j.connected)if(x.serial)conn[x.serial]=x.dev;
+ const conn={};for(const x of j.connected)if(x.serial)conn[x.serial]=x.dev;CONN=conn;
  const key=JSON.stringify([j.history,conn]);if(key===lastHist)return;lastHist=key;
  let h='';
  for(const [s,x] of Object.entries(j.history||{}).sort((a,b)=>(b[1].last_seen||'').localeCompare(a[1].last_seen||''))){
@@ -973,15 +1163,73 @@ function renderHist(j){
   h+=`<div class=card style="background:#161616">
   <div class=big>${esc(x.model||'?')} <span class=muted>· Serial</span> ${esc(s)}</div>
   <div class=muted>${gb(x.size||0)} · firmware ${esc(x.firmware||'?')} · ${c?`<span class=ok>connected (${esc(c)})</span>`:'<span class=warn>not connected</span>'} · first seen ${esc(x.first_seen)} · last seen ${esc(x.last_seen)}</div>
-  <table style="margin-top:8px"><tr><th>Attribute</th><th>Before<br><span class=muted>${esc(b.time||'-')}</span></th><th>${c?'Current':'After (last reading)'}<br><span class=muted>${esc(l.time||'-')}</span></th><th>Change</th></tr>
-  ${HROWS.map(([k,n])=>`<tr><td>${n}</td><td>${hv(k,b[k])}</td><td>${hv(k,l[k])}</td><td>${hdiff(k,b[k],l[k])}</td></tr>`).join('')}</table>
+  <table style="margin-top:8px"><tr><th>ID</th><th>Attribute</th><th>Before<br><span class=muted>${esc(b.time||'-')}</span></th><th>${c?'Current':'After (last reading)'}<br><span class=muted>${esc(l.time||'-')}</span></th><th>Change</th></tr>
+  ${HROWS.map(([k,n,id])=>`<tr><td class=muted>${id}</td><td>${n}</td><td>${hv(k,b[k])}</td><td>${hv(k,l[k])}</td><td>${hdiff(k,b[k],l[k])}</td></tr>`).join('')}</table>
   <div class=muted style="margin-top:6px">Before: ${esc(b.source||'-')}</div>
-  <div style="margin-top:6px">Full smartctl reports: ${r.before?`<a href="/reports/${encodeURIComponent(r.before)}" target=_blank>Before</a>`:'-'} · ${r.latest?`<a href="/reports/${encodeURIComponent(r.latest)}" target=_blank>Latest</a>`:'-'}</div>
-  <details style="margin-top:6px"><summary>Changes over time (${tl.length})</summary><table><tr><th>Date / time</th><th>Health</th><th>Realloc</th><th>Pending</th><th>Uncorr</th><th>187</th><th>CRC</th><th>Self-test</th></tr>
+  <div style="margin-top:6px"><button data-smart="${esc(s)}">🔍 Full S.M.A.R.T. table</button> Full smartctl reports: ${r.before?`<a href="/reports/${encodeURIComponent(r.before)}" target=_blank>Before</a>`:'-'} · ${r.latest?`<a href="/reports/${encodeURIComponent(r.latest)}" target=_blank>Latest</a>`:'-'}</div>
+  <details style="margin-top:6px"><summary>Changes over time (${tl.length})</summary><table><tr><th>Date / time</th><th>Health</th><th>Realloc (5)</th><th>Pending (197)</th><th>Uncorr (198)</th><th>Rep. uncorr (187)</th><th>CRC (199)</th><th>Self-test</th></tr>
   ${tl.slice().reverse().map(t=>`<tr><td>${esc(t.time)}</td><td>${hv('passed',t.passed)}</td><td>${hv('',t.realloc)}</td><td>${hv('',t.pending)}</td><td>${hv('',t.uncorrect)}</td><td>${hv('',t.reported_uncorrect)}</td><td>${hv('',t.crc)}</td><td>${esc(t.last_selftest||'-')}</td></tr>`).join('')}</table></details></div>`;
  }
  document.getElementById('hist').innerHTML=h||'<div class=muted>No SMART readings recorded yet.</div>';
 }
+let CONN={},SM={serial:null,tab:'current',data:null};
+const HBADID=[5,10,187,188,196,197,198,199];
+function nv(v){return v===undefined||v===null||v===''?'<span class=muted>-</span>':esc(typeof v==='number'?v.toLocaleString():v)}
+function rawNum(a){if(!a)return null;const m=String(a.raw_str??'').match(/^\d+/);return m?Number(m[0]):(typeof a.raw==='number'?a.raw:null)}
+function rawTxt(a){return a&&a.raw_str!=null&&a.raw_str!==''?esc(a.raw_str):nv(a&&a.raw)}
+function attrTable(attrs){
+ if(!attrs||!attrs.length)return '<div class=muted>No full attribute table stored for this reading.</div>';
+ return '<div style="overflow-x:auto"><table><tr><th class=num>ID</th><th>Attribute</th><th>Value</th><th class=num>Normalized</th><th class=num>Threshold</th><th class=num>Worst</th><th class=num>Margin</th><th>Type</th><th>Flags</th><th>Failing</th></tr>'+
+ attrs.map(a=>{const m=(a.thresh>0&&typeof a.value==='number')?a.value-a.thresh:null;
+  const failing=a.failed&&a.failed!=='-',near=m!==null&&m<=10,cls=failing?'fail':(near?'near':'');
+  const bad=HBADID.includes(a.id)&&rawNum(a)>0;
+  return `<tr class="${cls}"><td class=num>${a.id}</td><td>${esc(a.name)}</td><td class="${bad?'bad':''}">${rawTxt(a)}</td><td class=num>${nv(a.value)}</td><td class=num>${nv(a.thresh)}</td><td class=num>${nv(a.worst)}</td><td class="num ${near?'bad':''}">${m===null?'<span class=muted>-</span>':m}</td><td>${a.prefail?'<b>Pre-fail</b>':'Old age'}</td><td><code>${esc(a.flags||'-')}</code></td><td class="${failing?'bad':''}">${esc(a.failed||'-')}</td></tr>`}).join('')+'</table></div>'}
+function cmpTable(b,l){
+ const B={},L={};(b||[]).forEach(a=>B[a.id]=a);(l||[]).forEach(a=>L[a.id]=a);
+ const ids=[...new Set([...Object.keys(B),...Object.keys(L)])].map(Number).sort((x,y)=>x-y);
+ if(!ids.length||!(b||[]).length||!(l||[]).length)return '<div class=muted>Needs a full attribute table for both readings.</div>';
+ return '<div style="overflow-x:auto"><table><tr><th class=num>ID</th><th>Attribute</th><th>Value before</th><th>Value now</th><th class=num>Change</th><th class=num>Norm. before</th><th class=num>Norm. now</th><th class=num>Threshold</th><th class=num>Worst now</th></tr>'+
+ ids.map(i=>{const x=B[i]||{},y=L[i]||{},rb=rawNum(x),ra=rawNum(y),d=(rb!==null&&ra!==null)?ra-rb:null;
+  const dc=!d?'muted':(HBADID.includes(i)?(d>0?'bad':'ok'):'');
+  const nd=(y.prefail&&typeof x.value==='number'&&typeof y.value==='number'&&y.value<x.value)?'bad':'';
+  return `<tr><td class=num>${i}</td><td>${esc(y.name||x.name)}</td><td>${rawTxt(x)}</td><td>${rawTxt(y)}</td><td class="num ${dc}">${d===null?'-':(d>0?'+':'')+d.toLocaleString()}</td><td class=num>${nv(x.value)}</td><td class="num ${nd}">${nv(y.value)}</td><td class=num>${nv(y.thresh??x.thresh)}</td><td class=num>${nv(y.worst)}</td></tr>`}).join('')+'</table></div>'}
+function snapHead(s,label){return `<div style="margin-bottom:8px"><b>${label}</b> — taken <b>${esc(s.time||'-')}</b> · Health ${hv('passed',s.passed)} · Temp ${nv(s.temp)}°C · Power-on ${nv(s.hours)} h · Power cycles ${nv(s.power_cycles)} · Last self-test: ${esc(s.last_selftest||'-')}${s.source?`<br><span class=muted>${esc(s.source)}</span>`:''}${s.attrs_note?` <span class=muted>· table ${esc(s.attrs_note)}</span>`:''}</div>`}
+const SLEGEND=`<div class=muted style="margin-top:12px;font-size:.9em;line-height:1.6">
+<b>Value</b> = raw value reported by the drive · <b>Normalized</b> = manufacturer's health score (higher is better) · <b>Threshold</b> = score at which the attribute counts as FAILED (0 = it can never trigger FAILED) · <b>Worst</b> = lowest score ever · <b>Margin</b> = Normalized − Threshold (orange row = 10 or less, close to failing) · <b>Failing</b> = FAILING_NOW / In_the_past (red row)<br>
+<b>Flags:</b> P pre-failure · O updated online · S performance · R error rate · C event count · K auto-keep · <b>Seagate:</b> raw values of 1, 7 and 195 are packed counters, not error counts</div>`;
+async function openSmart(serial,keepTab){
+ SM.serial=serial;if(!keepTab)SM.tab='current';
+ document.getElementById('mbox').innerHTML='<div class=muted>Loading…</div>';
+ document.getElementById('smodal').classList.add('open');
+ try{const r=await fetch('/api/smart-detail?serial='+encodeURIComponent(serial));SM.data=await r.json();}
+ catch(e){SM.data={error:String(e)}}
+ renderSmart();
+}
+function closeSmart(){document.getElementById('smodal').classList.remove('open');SM.serial=null}
+function renderSmart(){
+ const h=SM.data||{},box=document.getElementById('mbox');
+ const closeBtn='<button data-close=1>✕ Close</button>';
+ if(h.error){box.innerHTML=`<div style="display:flex;justify-content:space-between"><b>Serial ${esc(SM.serial)}</b>${closeBtn}</div><p class=bad>${esc(h.error)}</p>`;return}
+ const b=h.before||{},l=h.latest||{},r=h.reports||{},c=CONN[SM.serial],nowL=c?'Current':'After (last reading)';
+ const tab=(id,label)=>`<button class="${SM.tab===id?'on':''}" data-tab="${id}">${label}</button>`;
+ let body;
+ if(SM.tab==='before') body=snapHead(b,'Before')+attrTable(b.attrs);
+ else if(SM.tab==='compare') body=`<div style="margin-bottom:8px">Before <b>${esc(b.time||'-')}</b> → ${nowL} <b>${esc(l.time||'-')}</b></div>`+cmpTable(b.attrs,l.attrs);
+ else body=snapHead(l,nowL)+attrTable(l.attrs);
+ box.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h2 style="margin:0">S.M.A.R.T. values — ${esc(h.model||'?')}</h2>${closeBtn}</div>
+ <div class=muted style="margin-top:4px">Serial <b>${esc(SM.serial)}</b> · ${gb(h.size||0)} · firmware ${esc(h.firmware||'?')} · ${c?`<span class=ok>connected (${esc(c)})</span>`:'<span class=warn>not connected</span>'} · first seen ${esc(h.first_seen||'-')} · last seen ${esc(h.last_seen||'-')}</div>
+ <div class=tabs style="margin:12px 0">${tab('current',c?'Current':'After')}${tab('before','Before')}${tab('compare','Before vs '+(c?'current':'after'))} <button data-refresh=1>↻ Refresh</button></div>
+ ${body}${SLEGEND}
+ <div style="margin-top:8px">Full smartctl reports: ${r.before?`<a href="/reports/${encodeURIComponent(r.before)}" target=_blank>Before</a>`:'-'} · ${r.latest?`<a href="/reports/${encodeURIComponent(r.latest)}" target=_blank>Latest</a>`:'-'} · <a href="/smart-report.txt" target=_blank>📄 Final text report</a></div>`;
+}
+document.addEventListener('click',e=>{
+ const t=e.target,sb=t.closest('button[data-smart]');
+ if(sb){openSmart(sb.dataset.smart);return}
+ if(t.id==='smodal'||t.closest('button[data-close]')){closeSmart();return}
+ const tb=t.closest('button[data-tab]');if(tb){SM.tab=tb.dataset.tab;renderSmart();return}
+ if(t.closest('button[data-refresh]')&&SM.serial)openSmart(SM.serial,true);
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeSmart()});
 async function tick(){
  const j=await (await fetch('/api/status')).json();
  document.getElementById('total').textContent=dur(j.total_seconds);
@@ -1001,7 +1249,7 @@ async function tick(){
   <tr><td>Time on this task</td><td>${active?dur(d.task_elapsed):'-'}</td></tr>
   <tr><td>Time on this drive (total)</td><td>${dur(d.drive_elapsed)}</td></tr>
   <tr><td>I/O errors read / write / verify</td><td class=${(e.read||e.write||e.verify)?'bad':''}>${e.read||0} / ${e.write||0} / ${e.verify||0}</td></tr>
-  <tr><td>SMART health</td><td>${smartCell(sm)}</td></tr>
+  <tr><td>SMART health</td><td>${smartCell(sm)} <button data-smart="${esc(serial)}">🔍 Full table</button></td></tr>
   <tr><td>Reported uncorrect (187) / CRC (199)</td><td>${sm.reported_uncorrect??'?'} / ${sm.crc??'?'}</td></tr>
   <tr><td>Temperature / Power-on hours</td><td>${sm.temp??'?'}°C / ${sm.hours??'?'} h <span class=muted>(SMART read ${esc(sm.updated||'-')})</span></td></tr>
   </table>
@@ -1017,7 +1265,7 @@ async function tick(){
   if(x.mode&&x.mode!=='idle') s=`<b class=bad>ACTIVE: ${MODES[x.mode]}</b>`;
   else if(x.reason) s=`<span class=muted>🔒 ${esc(x.reason)}</span>`;
   else s=(x.smart&&x.smart.suspect?'<span class=tag>looks like a failing drive</span><br>':'')+(x.members&&x.members.length?'<span class=tag>contains old data from '+esc(x.members.join(', '))+' - erased automatically</span><br>':'')+startBtns(x.serial);
-  c+=`<tr><td>${esc(x.dev)}</td><td>${esc(x.model)}</td><td>${esc(x.serial)}</td><td>${gb(x.size)}</td><td>${esc(x.tran)}</td><td>${smartCell(x.smart)}</td><td>${s}</td></tr>`;
+  c+=`<tr><td>${esc(x.dev)}</td><td>${esc(x.model)}</td><td>${esc(x.serial)}</td><td>${gb(x.size)}</td><td>${esc(x.tran)}</td><td>${smartCell(x.smart)}${x.serial?` <button data-smart="${esc(x.serial)}" title="Full S.M.A.R.T. table">🔍</button>`:''}</td><td>${s}</td></tr>`;
  }
  document.getElementById('conn').innerHTML=c;
  document.getElementById('ev').textContent=j.events.join('\n');
@@ -1051,6 +1299,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(404, {"error": "report not found"})
             with open(p, errors="replace") as f:
                 return self.send(200, f.read(), "text/plain; charset=utf-8")
+        if self.path.startswith("/api/smart-detail"):
+            import urllib.parse
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            h = hist_detail((q.get("serial") or [""])[0])
+            if not h:
+                return self.send(404, {"error": "no SMART history for that drive"})
+            return self.send(200, h)
         if self.path.startswith("/smart-report.txt"):
             return self.send(200, hist_text(), "text/plain; charset=utf-8")
         if not self.path.startswith("/api/status"):
@@ -1060,9 +1315,9 @@ class Handler(BaseHTTPRequestHandler):
             conn = []
             for d in disks:
                 ds = STATE["drives"].get(d["serial"]) if d["serial"] else None
-                conn.append(dict(d, reason=why_not(d, disks, probe=(ds or {}).get("mode", "idle") == "idle"), smart=SMART.get(d["serial"], {}),
+                conn.append(dict(d, reason=why_not(d, disks, probe=(ds or {}).get("mode", "idle") == "idle"), smart=smart_lite(SMART.get(d["serial"], {})),
                                  mode=(ds or {}).get("mode")))
-            drives = {s: dict(ds, history=ds.get("history", [])[-10:], smart=SMART.get(s, {}),
+            drives = {s: dict(ds, history=ds.get("history", [])[-10:], smart=smart_lite(SMART.get(s, {})),
                               connected=any(x["serial"] == s for x in disks))
                       for s, ds in STATE["drives"].items()}
             body = json.dumps({"total_seconds": STATE.get("total_seconds", 0),
@@ -1179,6 +1434,7 @@ def main():
         pass
 
     import_old_reports()
+    backfill_attrs()
     signal.signal(signal.SIGTERM, lambda *a: STOP.set())
     signal.signal(signal.SIGINT, lambda *a: STOP.set())
     srv = ThreadingHTTPServer(("0.0.0.0", int(CFG["port"])), Handler)
