@@ -1,0 +1,17 @@
+{
+  "port": 8088,
+  "password": "change-me",
+  "seek_minutes": 30,
+  "run_smart_long": true,
+  "auto_arm_smart_failing": false,
+  "quick_wipe_mib": 64,
+
+  "discord_webhook": "",
+  "discord_mention": "",
+  "notify_ui_url": "",
+  "notify_each_step": true,
+  "notify_summary_hours": 12,
+  "notify_stall_minutes": 15,
+  "notify_temp_c": 55,
+  "notify_poll_seconds": 15
+}
