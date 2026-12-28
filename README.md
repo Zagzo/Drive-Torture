@@ -18,6 +18,7 @@ Drive Torture repeatedly writes, reads back and verifies every sector of a hard 
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Configuration](#configuration)
+- [systemd services](#systemd-services)
 - [Using the web UI](#using-the-web-ui)
 - [Discord notifications](#discord-notifications)
 - [SMART history and RMA evidence](#smart-history-and-rma-evidence)
@@ -130,6 +131,7 @@ sudo python3 /opt/drive-torture/notifier.py --test      # posts a test message t
 The drives you want to test should show **AVAILABLE**, and the system disk should show a lock reason.
 
 ### 7. Install the services
+See [systemd services](#systemd-services) for the full unit files and what each setting does.
 ```bash
 sudo cp systemd/drive-torture.service systemd/drive-torture-notify.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -188,6 +190,100 @@ sudo ufw allow from 192.168.0.0/16 to any port 8088 proto tcp
 | `notify_poll_seconds` | `15` | How often the notifier checks the status |
 
 After editing, restart: `sudo systemctl restart drive-torture drive-torture-notify`
+
+---
+
+## systemd services
+
+Drive Torture runs as two services: the main program, and the Discord notifier as a separate service. Both start on boot and restart automatically if they crash. The unit files are in the `systemd/` folder of this repo. Copy them to `/etc/systemd/system/`.
+
+### `drive-torture.service`
+
+Main service: jobs, web UI and SMART history.
+
+```ini
+[Unit]
+Description=Drive Torture (destructive HDD burn-in)
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/drive-torture/drive_torture.py
+WorkingDirectory=/opt/drive-torture
+Restart=always
+RestartSec=10
+TimeoutStopSec=60
+User=root
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### `drive-torture-notify.service`
+
+Discord notifier. Optional: only needed if `discord_webhook` is set.
+
+```ini
+[Unit]
+Description=Drive Torture Discord notifier
+After=network-online.target drive-torture.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/drive-torture/notifier.py
+WorkingDirectory=/opt/drive-torture
+Restart=always
+RestartSec=15
+User=root
+
+[Install]
+WantedBy=multi-user.target
+```
+
+| Setting | Value | Why |
+|---|---|---|
+| `After=local-fs.target` | main | Waits for local filesystems, so `/opt/drive-torture` and its state files are available before a job resumes |
+| `After=network-online.target` / `Wants=` | both | The web UI and Discord need the network. `Wants=` makes systemd wait for it but still start if the network is down. |
+| `After=drive-torture.service` | notifier | Starts the notifier after the main service, so its first status check usually succeeds |
+| `ExecStart` | both | Absolute paths to Python and the program. Change them if you install somewhere other than `/opt/drive-torture`. |
+| `WorkingDirectory` | both | Folder where `config.json`, `state.json`, `smart_history.json` and `logs/` are kept |
+| `Restart=always` | both | Restarts after a crash, an error or a kill, so a torture test never stays stopped |
+| `RestartSec` | 10 s / 15 s | Pause before restarting, so a fault can't cause a fast restart loop |
+| `TimeoutStopSec=60` | main | On shutdown, allows up to 60 s for running jobs to stop and progress to be saved before the process is killed |
+| `User=root` | both | Needed for raw disk access (`/dev/sdX`) and `smartctl` |
+| `WantedBy=multi-user.target` | both | Starts on a normal boot once `enable` has been run |
+
+### Install / enable
+
+```bash
+sudo cp systemd/drive-torture.service systemd/drive-torture-notify.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now drive-torture drive-torture-notify
+```
+
+Not using Discord? Enable only the main service:
+```bash
+sudo systemctl enable --now drive-torture
+```
+
+### Managing the services
+
+| What | Command |
+|---|---|
+| Status of both | `sudo systemctl status drive-torture drive-torture-notify --no-pager` |
+| Live logs | `journalctl -u drive-torture -f` · `journalctl -u drive-torture-notify -f` |
+| Logs since the last boot | `journalctl -u drive-torture -b` |
+| Restart after editing the config | `sudo systemctl restart drive-torture drive-torture-notify` |
+| Restart only the notifier (jobs keep running) | `sudo systemctl restart drive-torture-notify` |
+| Stop (jobs resume from their checkpoint on next start) | `sudo systemctl stop drive-torture` |
+| Turn off start on boot | `sudo systemctl disable drive-torture drive-torture-notify` |
+| Check if they start on boot | `systemctl is-enabled drive-torture drive-torture-notify` |
+
+> [!NOTE]
+> **Stopping or restarting the main service doesn't cancel jobs.** It saves progress and exits, and every job continues from its last checkpoint on the next start. To actually end a job, press **Stop** in the web UI.
+
+> [!TIP]
+> **Installing somewhere else?** If you change the install folder, update both `ExecStart` and `WorkingDirectory` in each unit file. Then run `sudo systemctl daemon-reload` and restart.
 
 ---
 
@@ -323,6 +419,10 @@ drive-torture/                 # this repository
 └── logs/
     ├── events.log             # every event and I/O error, with offsets
     └── smart_*.txt            # full smartctl -x reports
+
+/etc/systemd/system/           # on the board, after installing the services
+├── drive-torture.service
+└── drive-torture-notify.service
 ```
 
 ### HTTP endpoints
@@ -362,9 +462,11 @@ drive-torture/                 # this repository
 | 🔒 *no serial number* / *duplicate serial* | The USB adapter is hiding the info. Use a SATA port. |
 | Drive not listed at all | Check its cables and power, then run `sudo dmesg \| grep -iE "ata\|sd[a-z]"` |
 | Web UI won't load | `sudo systemctl status drive-torture`, then check the firewall |
+| Service keeps restarting | `journalctl -u drive-torture -b` shows the error (often a typo in `config.json`) |
 | No Discord messages | Run `notifier.py --test`. It explains the error (e.g. 404 means wrong webhook URL). |
 | "Wrong password" | `sudo grep password /opt/drive-torture/config.json` |
 | Board didn't power on after a power cut | Set the BIOS *State After G3* to S0 again |
+| Services didn't start after a reboot | `systemctl is-enabled drive-torture drive-torture-notify` should say `enabled`. If not, run `sudo systemctl enable drive-torture drive-torture-notify`. |
 | Ubuntu stuck in emergency mode | A wiped drive is still in `/etc/fstab`. Comment it out from the console and reboot. |
 | Progress stuck, but time keeps counting | The drive is retrying a dying sector or has hung. Check `dmesg`. The SMART data is usually enough evidence by then. |
 
@@ -383,6 +485,9 @@ Not normally. It's a heavy but normal workload, similar to a long burn-in. It on
 
 **What happens when a drive disconnects in the middle of a job?**
 The job pauses with status `missing`, checks every 15 seconds, and resumes from its last checkpoint when the drive comes back.
+
+**Does restarting the service or rebooting cancel a job?**
+No. Jobs continue from their last checkpoint. Only the **Stop** button in the web UI ends a job.
 
 **Can I run several drives at once?**
 Yes. Each drive runs in its own thread.
